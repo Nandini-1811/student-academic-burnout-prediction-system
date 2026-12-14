@@ -1,100 +1,117 @@
-import pandas as pd
-import numpy as np
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
-from imblearn.over_sampling import SMOTE
-from xgboost import XGBClassifier
-from sklearn.metrics import f1_score, recall_score, precision_score, roc_auc_score, classification_report
-from sklearn.preprocessing import LabelEncoder
+"""
+Trains and saves the models the backend uses.
+Deployed: hybrid_xgboost_model, hybrid_scaler, label_encoder, hybrid_feature_list
+Comparison only (mentor sidebar): compare_logistic, compare_tree, compare_linear
+All four models share the same 80/20 split, scaler and SMOTE setting.
+Usage (from ml folder):  python train_models.py   |   python train_models.py --regime linear
+"""
+import argparse, os, warnings
 import joblib
-import os
+import numpy as np
+import pandas as pd
+from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.metrics import (classification_report, confusion_matrix, f1_score,
+                             precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.tree import DecisionTreeClassifier
+from xgboost import XGBClassifier
+from generate_data import FEATURES, SURVEY
 
+warnings.filterwarnings("ignore")
+DATA = {"linear": "data/synthetic_students.csv", "nonlinear": "data/synthetic_students_nonlinear.csv"}
+ORDINAL = {"Low": 0, "Medium": 1, "High": 2}
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--regime", choices=["linear", "nonlinear"], default="nonlinear")
+args = ap.parse_args()
 os.makedirs("models", exist_ok=True)
+os.makedirs("results", exist_ok=True)
 
-# ---- Load data ----
-df = pd.read_csv("data/synthetic_students.csv")
+df = pd.read_csv(DATA[args.regime])
+before = len(df)
+df = df.dropna(subset=SURVEY).reset_index(drop=True)
+print(f"Regime: {args.regime}. Using {len(df)} of {before} students.")
 
-survey_features = [
-    "mbi_exhaustion", "mbi_cynicism", "mbi_efficacy",
-    "dass_depression", "dass_anxiety", "dass_stress", "cope_score"
-]
-behavioral_features = [
-    "attendance_rate", "grade_decline_slope", "assignment_completion_rate",
-    "late_submission_count", "lms_login_frequency", "time_on_task_weekly",
-    "engagement_variability"
-]
-hybrid_features = survey_features + behavioral_features
-
-# ---- Encode target ----
 le = LabelEncoder()
-y = le.fit_transform(df["risk_level"])  # Low=1, Medium=2, High=0 (alphabetical) -- we print mapping below
+y = le.fit_transform(df["risk_level"])
+y_ord = df["risk_level"].map(ORDINAL).values
 print("Label mapping:", dict(zip(le.classes_, le.transform(le.classes_))))
 
-def train_and_evaluate(feature_list, model_name):
-    X = df[feature_list]
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
+X_train, X_test, y_train, y_test, o_train, o_test = train_test_split(
+    df[FEATURES], y, y_ord, test_size=0.2, random_state=42, stratify=y)
 
-    # Scale
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
 
-    # SMOTE -- only on training data
-    sm = SMOTE(random_state=42, k_neighbors=3)
-    X_train_res, y_train_res = sm.fit_resample(X_train_scaled, y_train)
+def tuned(estimator, grid):
+    pipe = Pipeline([("sc", StandardScaler()),
+                     ("smote", SMOTE(random_state=0, k_neighbors=3)),
+                     ("m", estimator)])
+    return GridSearchCV(pipe, grid, cv=3, scoring="f1_macro", n_jobs=1).fit(X_train, y_train)
 
-    # Train XGBoost
-    model = XGBClassifier(
-        n_estimators=200, max_depth=5, learning_rate=0.1,
-        eval_metric="mlogloss", random_state=42
-    )
-    model.fit(X_train_res, y_train_res)
 
-    # Predict
-    y_pred = model.predict(X_test_scaled)
-    y_proba = model.predict_proba(X_test_scaled)
+xgb_s = tuned(XGBClassifier(eval_metric="mlogloss", random_state=0, n_jobs=2, verbosity=0),
+              {"m__n_estimators": [100, 200], "m__max_depth": [3, 5], "m__learning_rate": [0.05, 0.1]})
+log_s = tuned(LogisticRegression(max_iter=2000), {"m__C": [0.1, 1, 10]})
+tree_s = tuned(DecisionTreeClassifier(random_state=0),
+               {"m__max_depth": [3, 5, 8], "m__min_samples_leaf": [5, 20]})
+print("XGBoost:", xgb_s.best_params_, "| Logistic:", log_s.best_params_, "| Tree:", tree_s.best_params_)
 
-    f1 = f1_score(y_test, y_pred, average="macro")
-    recall = recall_score(y_test, y_pred, average="macro")
-    precision = precision_score(y_test, y_pred, average="macro")
-    roc_auc = roc_auc_score(y_test, y_proba, multi_class="ovr", average="macro")
+scaler = xgb_s.best_estimator_.named_steps["sc"]      # identical in every pipeline
+xgb_model = xgb_s.best_estimator_.named_steps["m"]
+log_model = log_s.best_estimator_.named_steps["m"]
+tree_model = tree_s.best_estimator_.named_steps["m"]
+lin_model = LinearRegression().fit(scaler.transform(X_train), o_train)
 
-    print(f"\n===== {model_name} =====")
-    print(f"F1 (macro):      {f1:.3f}")
-    print(f"Recall (macro):  {recall:.3f}")
-    print(f"Precision (macro): {precision:.3f}")
-    print(f"ROC-AUC (macro): {roc_auc:.3f}")
-    print(classification_report(y_test, y_pred, target_names=le.classes_))
+Xs = scaler.transform(X_test)
+NAMES = np.array(["Low", "Medium", "High"])
 
-    return {
-        "model": model_name, "f1": f1, "recall": recall,
-        "precision": precision, "roc_auc": roc_auc
-    }, model, scaler
 
-results = []
+def lin_predict(X):
+    cls = np.clip(np.rint(lin_model.predict(X)), 0, 2).astype(int)
+    return le.transform(NAMES[cls])
 
-r1, _, _ = train_and_evaluate(survey_features, "Survey-only")
-results.append(r1)
 
-r2, _, _ = train_and_evaluate(behavioral_features, "Behavioral-only")
-results.append(r2)
+def lin_proba(X):
+    d = -((lin_model.predict(X)[:, None] - np.arange(3)[None, :]) ** 2) * 4
+    e = np.exp(d - d.max(1, keepdims=True))
+    p = e / e.sum(1, keepdims=True)                    # columns: Low, Medium, High
+    return p[:, [list(NAMES).index(c) for c in le.classes_]]
 
-r3, hybrid_model, hybrid_scaler = train_and_evaluate(hybrid_features, "Hybrid XGBoost")
-results.append(r3)
 
-# ---- Comparison table ----
-comparison_df = pd.DataFrame(results)
-print("\n\n===== COMPARISON TABLE =====")
-print(comparison_df.to_string(index=False))
-comparison_df.to_csv("models/comparison_table.csv", index=False)
+high_idx = le.transform(["High"])[0]
+rows = []
+for name, pred, proba in [
+    ("Linear regression (ordinal)", lin_predict(Xs), lin_proba(Xs)),
+    ("Logistic regression", log_model.predict(Xs), log_model.predict_proba(Xs)),
+    ("Decision tree", tree_model.predict(Xs), tree_model.predict_proba(Xs)),
+    ("XGBoost (deployed)", xgb_model.predict(Xs), xgb_model.predict_proba(Xs)),
+]:
+    rows.append(dict(model=name,
+                     precision_macro=precision_score(y_test, pred, average="macro"),
+                     recall_macro=recall_score(y_test, pred, average="macro"),
+                     f1_macro=f1_score(y_test, pred, average="macro"),
+                     roc_auc_ovr=roc_auc_score(y_test, proba, multi_class="ovr"),
+                     high_risk_recall=recall_score(y_test, pred, labels=[high_idx], average="macro")))
+table = pd.DataFrame(rows).round(3)
+print(f"\nHeld-out test set (n = {len(y_test)}), all four models, same students")
+print(table.to_string(index=False))
+table.to_csv(f"results/final_models_{args.regime}_metrics.csv", index=False)
 
-# ---- Save the winning hybrid model ----
-joblib.dump(hybrid_model, "models/hybrid_xgboost_model.pkl")
-joblib.dump(hybrid_scaler, "models/hybrid_scaler.pkl")
+xp = xgb_model.predict(Xs)
+print("\nDeployed model (XGBoost):")
+print(classification_report(y_test, xp, target_names=le.classes_))
+cm = pd.DataFrame(confusion_matrix(y_test, xp), index=[f"true_{c}" for c in le.classes_],
+                  columns=[f"pred_{c}" for c in le.classes_])
+print(cm)
+cm.to_csv(f"results/final_model_{args.regime}_confusion_matrix.csv")
+
+joblib.dump(xgb_model, "models/hybrid_xgboost_model.pkl")
+joblib.dump(scaler, "models/hybrid_scaler.pkl")
 joblib.dump(le, "models/label_encoder.pkl")
-joblib.dump(hybrid_features, "models/hybrid_feature_list.pkl")
-
-print("\nSaved: models/hybrid_xgboost_model.pkl, hybrid_scaler.pkl, label_encoder.pkl")
-print("Saved comparison table to models/comparison_table.csv")
+joblib.dump(FEATURES, "models/hybrid_feature_list.pkl")
+joblib.dump(log_model, "models/compare_logistic.pkl")
+joblib.dump(tree_model, "models/compare_tree.pkl")
+joblib.dump(lin_model, "models/compare_linear.pkl")
+print("\nSaved 7 files in ml/models/. Copy them all to backend/models/.")
